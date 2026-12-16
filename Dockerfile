@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 #
 # RomM all-in-one: the official RomM image plus a bundled MariaDB server,
-# supervised by the s6-overlay that RomM already ships.
+# supervised by the s6-overlay that RomM already ships, with linuxserver-style
+# PUID/PGID handling.
 #
 # Build:  docker build --build-arg ROMM_VERSION=5.5.2 -t romm-aio .
 
@@ -9,26 +10,30 @@ ARG ROMM_IMAGE=rommapp/romm
 ARG ROMM_VERSION=latest
 FROM ${ROMM_IMAGE}:${ROMM_VERSION}
 
-# The mysql user is created before the package is installed so its UID/GID stay
-# the same across rebuilds, which keeps the files in /var/lib/mysql readable.
+# The checks after the install make the build fail loudly if a future RomM
+# release drops something this image relies on.
 RUN set -eux; \
-    addgroup -S -g 3306 mysql; \
-    adduser -S -D -H -u 3306 -G mysql -h /var/lib/mysql -s /sbin/nologin mysql; \
-    apk add --no-cache mariadb mariadb-client; \
+    apk add --no-cache mariadb mariadb-client su-exec; \
     apk add --no-cache mariadb-server-utils || true; \
-    for bin in mariadbd mariadb-install-db mariadb mariadb-admin; do command -v "${bin}"; done; \
-    rm -rf /var/lib/mysql; \
+    for bin in mariadbd mariadb-install-db mariadb mariadb-admin mariadb-dump su-exec; do \
+        command -v "${bin}"; \
+    done; \
+    test -x /docker-entrypoint.sh; \
+    id romm; \
+    rm -rf /var/lib/mysql /run/mysqld; \
     mkdir -p /var/lib/mysql /run/mysqld; \
-    chown mysql:mysql /var/lib/mysql /run/mysqld
+    chown romm:romm /var/lib/mysql; \
+    chmod 1777 /run/mysqld
 
+COPY --chmod=755 aio/entrypoint    /aio-entrypoint
 COPY --chmod=755 aio/mariadb-run   /etc/s6-overlay/s6-rc.d/aio-mariadb/run
 COPY --chmod=755 aio/mariadb-ready /etc/s6-overlay/scripts/aio-mariadb-ready
+COPY --chmod=755 aio/romm-db       /usr/local/bin/romm-db
 
 # Register two services with RomM's supervisor:
 #   aio-mariadb        the database server (longrun)
-#   aio-mariadb-ready  waits for it, then creates the database and user (oneshot)
-# and make RomM's migrations wait for the second one. The two `test` lines make
-# the build fail loudly if a future RomM release changes its service layout.
+#   aio-mariadb-ready  waits for it and hands RomM the password (oneshot)
+# and make RomM's migrations wait for the second one.
 RUN set -eux; \
     s6=/etc/s6-overlay; \
     test -d "${s6}/s6-rc.d/romm-migrations/dependencies.d"; \
@@ -57,3 +62,8 @@ ENV DB_HOST=127.0.0.1 \
     S6_SERVICES_GRACETIME=30000
 
 VOLUME ["/var/lib/mysql"]
+
+# Declaring ENTRYPOINT clears the CMD inherited from the base image, so it is
+# repeated here. /aio-entrypoint hands over to RomM's own /docker-entrypoint.sh.
+ENTRYPOINT ["/aio-entrypoint"]
+CMD ["/init"]

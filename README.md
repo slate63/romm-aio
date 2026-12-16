@@ -1,9 +1,10 @@
 # RomM all-in-one
 
 The official [RomM](https://github.com/rommapp/romm) image with a MariaDB server
-bundled inside, so the whole thing runs as one container. A GitHub Actions
-workflow rebuilds it whenever RomM publishes a new stable release and pushes it
-to `ghcr.io/<your-github-user>/romm-aio`.
+bundled inside, so the whole thing runs as one container. It takes `PUID` and
+`PGID` the same way the linuxserver.io images do. A GitHub Actions workflow
+rebuilds it whenever RomM publishes a new stable release and pushes it to
+`ghcr.io/slate63/romm-aio`.
 
 This is an unofficial repackaging. RomM's maintainers support the two-container
 setup, not this one.
@@ -11,49 +12,61 @@ setup, not this one.
 ## Files
 
 ```
-Dockerfile                     adds MariaDB to rommapp/romm
-aio/mariadb-run                starts the database server
-aio/mariadb-ready              creates RomM's database, user and password
+Dockerfile                     adds MariaDB and the PUID/PGID entrypoint to rommapp/romm
+aio/entrypoint                 fixes folder ownership, then drops to PUID:PGID
+aio/mariadb-run                starts the database and creates RomM's database, user and password
+aio/mariadb-ready              holds RomM back until the database answers
+aio/romm-db                    helper for a SQL prompt or a backup
+tests/smoke.sh                 boots the image three ways and checks it works
 .github/workflows/build.yml    builds, tests and publishes the image
 ```
 
-## Setup
-
-1. Create a new GitHub repository and push these files to its `main` branch,
-   keeping the folder layout above.
-2. Open the repository's **Actions** tab. The first build starts on that push
-   and takes a few minutes. It only publishes if the image boots and RomM
-   answers.
-3. On the NAS, pull and run it (replace `YOUR_GITHUB_USER`, lowercase):
+## Run it
 
 ```bash
-mkdir -p /volume1/dockerssd/romm/{db,resources,redis,assets,config}
+mkdir -p /volume1/docker/romm/{db,resources,redis,assets,config}
 
 docker run \
 -d \
 --name romm \
 -p 8080:8080/tcp \
 -e TZ=America/New_York \
+-e PUID=1026 \
+-e PGID=100 \
 -e ROMM_AUTH_SECRET_KEY=PASTE_KEY_HERE \
 -v /volume1/roms:/romm/library \
--v /volume1/dockerssd/romm/db:/var/lib/mysql \
--v /volume1/dockerssd/romm/resources:/romm/resources \
--v /volume1/dockerssd/romm/redis:/redis-data \
--v /volume1/dockerssd/romm/assets:/romm/assets \
--v /volume1/dockerssd/romm/config:/romm/config \
+-v /volume1/docker/romm/db:/var/lib/mysql \
+-v /volume1/docker/romm/resources:/romm/resources \
+-v /volume1/docker/romm/redis:/redis-data \
+-v /volume1/docker/romm/assets:/romm/assets \
+-v /volume1/docker/romm/config:/romm/config \
 --stop-timeout 60 \
 --restart=always \
-ghcr.io/YOUR_GITHUB_USER/romm-aio:latest
+ghcr.io/slate63/romm-aio:latest
 ```
 
-Generate the key with `openssl rand -hex 32`.
+Generate the key with `openssl rand -hex 32` and keep it; reusing it when you
+recreate the container keeps everyone logged in.
 
 If the pull is refused, the package is private: on GitHub go to your profile >
 **Packages** > `romm-aio` > **Package settings** and change the visibility to
 public, or run `docker login ghcr.io` on the NAS with a personal access token
 that has `read:packages`.
 
-## How it behaves
+## Users and permissions
+
+- The container starts as root, makes `db`, `resources`, `redis`, `assets` and
+  `config` belong to `PUID:PGID`, then runs everything (RomM, its cache, the
+  web server and MariaDB) as that user.
+- Without `PUID`/`PGID` it uses 1000:1000.
+- The library folder is never re-owned. It has to be readable by `PUID:PGID`
+  already, and writable if you want to upload through the web UI. The log shows
+  a warning at start if it is not readable.
+- `docker run --user 1026:100` also works instead of `PUID`/`PGID`. In that
+  mode the container cannot fix ownership for you, so the folders must already
+  belong to that user.
+
+## Database
 
 - No database settings are needed. A random database password is generated on
   first start and kept in the `db` folder. Pass `-e DB_PASSWD=...` to set your
@@ -61,28 +74,25 @@ that has `read:packages`.
 - MariaDB listens only on 127.0.0.1 inside the container.
 - Setting `-e DB_HOST=<some other host>` turns the bundled server off and uses
   that external database instead.
-- Do not pass `--user`. The container must start as root; MariaDB and nginx
-  drop privileges themselves.
 - `--stop-timeout 60` gives the database time to shut down cleanly.
+
+```bash
+docker exec -it romm romm-db                 # SQL prompt
+docker exec romm romm-db dump > romm.sql     # backup while running
+```
+
+Copying the `db` folder is also a valid backup, but only while the container is
+stopped.
 
 ## Updating
 
 ```bash
-docker pull ghcr.io/YOUR_GITHUB_USER/romm-aio:latest
+docker pull ghcr.io/slate63/romm-aio:latest
 docker stop romm && docker rm romm
 # then run the same docker run command again
 ```
 
 Version tags (for example `:5.5.2`) are published too if you prefer to pin.
-
-## Backups
-
-Everything the database needs is in `/volume1/dockerssd/romm/db`. Copy it only
-while the container is stopped, or take a dump from the running container:
-
-```bash
-docker exec romm mariadb-dump --socket=/run/mysqld/mysqld.sock -uroot romm > romm.sql
-```
 
 ## Workflow notes
 

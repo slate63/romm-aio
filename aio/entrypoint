@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Container entrypoint. Works like the linuxserver.io images: the container
+# starts as root, takes ownership of its data folders for PUID:PGID, then drops
+# to that user for everything else (RomM, valkey, nginx and MariaDB).
+#
+# If the container was started with `docker run --user`, there is nothing to
+# drop from, so it goes straight to RomM's own entrypoint.
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+log() { echo "[romm-aio][init] $*"; }
+
+if [[ ${EUID} -ne 0 ]]; then
+	log "Started as $(id -u):$(id -g) via --user, PUID/PGID are ignored"
+	exec /docker-entrypoint.sh "$@"
+fi
+
+PUID="${PUID:-1000}"
+PGID="${PGID:-1000}"
+if [[ ! ${PUID} =~ ^[0-9]+$ || ! ${PGID} =~ ^[0-9]+$ ]]; then
+	log "ERROR: PUID and PGID must be numbers (got PUID='${PUID}' PGID='${PGID}')"
+	exit 1
+fi
+
+log "User UID: ${PUID}"
+log "User GID: ${PGID}"
+
+# Point the image's romm account at the requested IDs so the user has a name
+# and a home directory inside the container.
+if [[ ${PUID} -ne 0 ]]; then
+	sed -i -E "s|^romm:([^:]*):[0-9]+:[0-9]+:|romm:\1:${PUID}:${PGID}:|" /etc/passwd ||
+		log "WARNING: could not update /etc/passwd"
+fi
+
+# Take ownership of a data folder, but only when its top level belongs to
+# someone else, so a normal start does not walk every file.
+own() {
+	local dir=$1
+	[[ -d ${dir} ]] || return 0
+	if [[ "$(stat -c '%u:%g' "${dir}")" != "${PUID}:${PGID}" ]]; then
+		log "Setting ownership of ${dir}"
+		chown -R "${PUID}:${PGID}" "${dir}" ||
+			log "WARNING: could not change ownership of ${dir}"
+	fi
+}
+
+# /romm itself is changed without -R so the library mount is never touched.
+chown "${PUID}:${PGID}" /romm 2>/dev/null || true
+for dir in /var/lib/mysql /redis-data /romm/resources /romm/assets /romm/config /home/romm; do
+	own "${dir}"
+done
+
+if [[ -d /romm/library && ${PUID} -ne 0 ]]; then
+	if ! su-exec "${PUID}:${PGID}" test -r /romm/library; then
+		log "WARNING: /romm/library is not readable by ${PUID}:${PGID}; fix the share's permissions on the host"
+	fi
+fi
+
+if [[ ${PUID} -eq 0 ]]; then
+	exec /docker-entrypoint.sh "$@"
+fi
+exec su-exec "${PUID}:${PGID}" /docker-entrypoint.sh "$@"

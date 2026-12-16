@@ -1,10 +1,10 @@
 name: Build RomM all-in-one
 
-# Builds the image, boots it to prove RomM and the bundled MariaDB both come
-# up, and only then pushes it to ghcr.io/<you>/romm-aio.
+# Builds the image, boots it with tests/smoke.sh to prove RomM and the bundled
+# MariaDB both come up, and only then pushes it to ghcr.io/<you>/romm-aio.
 #
 #   - daily:   checks for a new stable RomM release and builds it if there is one
-#   - push:    rebuilds when the Dockerfile, scripts or this workflow change
+#   - push:    rebuilds when the Dockerfile, scripts, tests or this workflow change
 #   - manual:  "Run workflow" button, optionally with a specific RomM version
 
 on:
@@ -15,6 +15,7 @@ on:
     paths:
       - Dockerfile
       - "aio/**"
+      - "tests/**"
       - .github/workflows/build.yml
   workflow_dispatch:
     inputs:
@@ -116,52 +117,7 @@ jobs:
 
       - name: Smoke test
         if: steps.plan.outputs.build == 'true'
-        run: |
-          set -euo pipefail
-
-          wait_for_romm() {
-            local label=$1
-            for _ in $(seq 1 150); do
-              if curl -fsS -o /dev/null http://127.0.0.1:8080/api/heartbeat; then
-                echo "RomM answered (${label})"
-                return 0
-              fi
-              if [[ "$(docker inspect -f '{{.State.Running}}' romm-aio-test)" != "true" ]]; then
-                echo "::error::Container exited (${label})"
-                return 1
-              fi
-              sleep 2
-            done
-            echo "::error::RomM did not answer within 5 minutes (${label})"
-            return 1
-          }
-
-          mkdir -p "${RUNNER_TEMP}/library/roms"
-          docker run -d \
-            --name romm-aio-test \
-            -p 8080:8080 \
-            -e ROMM_AUTH_SECRET_KEY="$(openssl rand -hex 32)" \
-            -v "${RUNNER_TEMP}/library:/romm/library" \
-            romm-aio:test
-
-          wait_for_romm "first start"
-
-          tables="$(docker exec romm-aio-test mariadb --socket=/run/mysqld/mysqld.sock -uroot -N -B \
-            -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='romm'")"
-          echo "Tables in the bundled database: ${tables}"
-          if [[ "${tables}" -lt 1 ]]; then
-            echo "::error::RomM did not create its tables in the bundled MariaDB"
-            exit 1
-          fi
-
-          # A second start proves the existing data directory is picked up again.
-          docker restart -t 60 romm-aio-test
-          sleep 5
-          wait_for_romm "after restart"
-
-      - name: Show container logs
-        if: failure() && steps.plan.outputs.build == 'true'
-        run: docker logs romm-aio-test 2>&1 | tail -n 300 || true
+        run: bash tests/smoke.sh romm-aio:test
 
       - name: Build and push
         if: steps.plan.outputs.build == 'true'

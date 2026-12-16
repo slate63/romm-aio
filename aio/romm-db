@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Open the bundled database as RomM's own database user.
+#
+#   docker exec -it romm romm-db                 SQL prompt
+#   docker exec romm romm-db -e "SHOW TABLES"    run one statement
+#   docker exec romm romm-db dump > romm.sql     full backup
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+PASSWORD_FILE=/var/lib/mysql/.romm-aio-db-password
+
+passwd="${DB_PASSWD:-}"
+if [[ -z ${passwd} && -n ${DB_PASSWD_FILE:-} && -r ${DB_PASSWD_FILE} ]]; then
+	passwd="$(<"${DB_PASSWD_FILE}")"
+fi
+if [[ -z ${passwd} && -r ${PASSWORD_FILE} ]]; then
+	passwd="$(<"${PASSWORD_FILE}")"
+fi
+
+# Passed through the environment so it never shows up in the process list.
+export MYSQL_PWD="${passwd}"
+
+declare -a conn=(--socket=/run/mysqld/mysqld.sock "--user=${DB_USER:-romm-user}")
+
+if [[ ${1:-} == "dump" ]]; then
+	shift
+	exec mariadb-dump "${conn[@]}" --single-transaction "$@" "${DB_NAME:-romm}"
+fi
+exec mariadb "${conn[@]}" "$@" "${DB_NAME:-romm}"

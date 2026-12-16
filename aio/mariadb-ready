@@ -1,13 +1,14 @@
 #!/command/with-contenv bash
-# s6 oneshot: wait for the bundled MariaDB, then make sure RomM's database,
-# user and password exist. RomM's migrations depend on this finishing.
+# s6 oneshot: wait for the bundled MariaDB to accept connections, then hand the
+# database password to RomM. RomM's migrations depend on this finishing.
 
 set -o errexit
 set -o nounset
 set -o pipefail
 
 DATADIR=/var/lib/mysql
-SOCKET=/run/mysqld/mysqld.sock
+RUNDIR=/run/mysqld
+SOCKET="${RUNDIR}/mysqld.sock"
 S6_ENV=/run/s6/container_environment
 PASSWORD_FILE="${DATADIR}/.romm-aio-db-password"
 
@@ -22,11 +23,11 @@ case "${DB_HOST:-127.0.0.1}" in
 *) exit 0 ;;
 esac
 
-db_name="${DB_NAME:-romm}"
-db_user="${DB_USER:-romm-user}"
-[[ ${db_name} =~ ^[A-Za-z0-9_-]+$ ]] || die "DB_NAME may only contain letters, digits, _ and -"
-[[ ${db_user} =~ ^[A-Za-z0-9_-]+$ ]] || die "DB_USER may only contain letters, digits, _ and -"
+[[ -w ${DATADIR} ]] ||
+	die "${DATADIR} is not writable by $(id -u):$(id -g). Fix the folder's owner on the host, or let the container start as root with PUID/PGID so it can do that itself."
 
+# The wait covers first-time initialisation and any system table upgrade.
+# `ping` succeeds as soon as the server answers, whatever the login result.
 wait_seconds="${AIO_DB_WAIT_SECONDS:-180}"
 ready=0
 for ((i = 0; i < wait_seconds * 2; i++)); do
@@ -38,41 +39,12 @@ for ((i = 0; i < wait_seconds * 2; i++)); do
 done
 ((ready == 1)) || die "MariaDB did not come up within ${wait_seconds}s"
 
-# After an image rebuild moves to a newer MariaDB, bring the system tables up
-# to date. This is a no-op when the versions already match.
-if command -v mariadb-upgrade >/dev/null 2>&1; then
-	mariadb-upgrade --socket="${SOCKET}" -uroot >/dev/null 2>&1 ||
-		log "WARNING: mariadb-upgrade reported a problem, continuing"
+# Later services read their environment from here.
+if [[ -z ${DB_PASSWD:-} ]]; then
+	[[ -s ${PASSWORD_FILE} ]] || die "${PASSWORD_FILE} is missing"
+	printf '%s' "$(<"${PASSWORD_FILE}")" >"${S6_ENV}/DB_PASSWD"
 fi
 
-# No password supplied: generate one once and keep it next to the data, then
-# hand it to every later service through the s6 container environment.
-db_passwd="${DB_PASSWD:-}"
-if [[ -z ${db_passwd} ]]; then
-	if [[ ! -s ${PASSWORD_FILE} ]]; then
-		(
-			umask 077
-			head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"${PASSWORD_FILE}"
-		)
-		log "Generated a database password (stored in ${PASSWORD_FILE})"
-	fi
-	db_passwd="$(<"${PASSWORD_FILE}")"
-	printf '%s' "${db_passwd}" >"${S6_ENV}/DB_PASSWD"
-fi
+rm -f "${RUNDIR}/init.sql"
 
-sql_passwd="${db_passwd//\\/\\\\}"
-sql_passwd="${sql_passwd//\'/\\\'}"
-
-# Sent on stdin so the password never appears on a command line. Both host
-# forms are created because loopback TCP can resolve to either.
-{
-	echo "CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-	for host in localhost 127.0.0.1; do
-		echo "CREATE USER IF NOT EXISTS '${db_user}'@'${host}' IDENTIFIED BY '${sql_passwd}';"
-		echo "ALTER USER '${db_user}'@'${host}' IDENTIFIED BY '${sql_passwd}';"
-		echo "GRANT ALL PRIVILEGES ON \`${db_name}\`.* TO '${db_user}'@'${host}';"
-	done
-	echo "FLUSH PRIVILEGES;"
-} | mariadb --socket="${SOCKET}" -uroot || die "Could not create the RomM database and user"
-
-log "MariaDB is ready (database '${db_name}', user '${db_user}')"
+log "MariaDB is ready (database '${DB_NAME:-romm}', user '${DB_USER:-romm-user}')"

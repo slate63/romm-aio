@@ -1,5 +1,6 @@
 #!/command/with-contenv bash
-# s6 longrun: the bundled MariaDB server.
+# s6 longrun: the bundled MariaDB server. Runs as whatever user the container
+# dropped to, and creates RomM's database, user and password as it starts.
 
 set -o errexit
 set -o nounset
@@ -7,49 +8,146 @@ set -o pipefail
 
 DATADIR=/var/lib/mysql
 RUNDIR=/run/mysqld
+SOCKET="${RUNDIR}/mysqld.sock"
+INIT_SQL="${RUNDIR}/init.sql"
+PASSWORD_FILE="${DATADIR}/.romm-aio-db-password"
 
 log() { echo "[romm-aio][mariadb] $*"; }
 
-# An external database was configured: stay down and tell s6 not to retry.
+# Stop, and tell s6 not to start this service again.
+stay_down() {
+	s6-svc -O .
+	exit "${1:-0}"
+}
+
+# An external database was configured.
 case "${DB_HOST:-127.0.0.1}" in
 127.0.0.1 | localhost | ::1) ;;
 *)
 	log "DB_HOST=${DB_HOST} is external, not starting the bundled MariaDB"
-	s6-svc -O .
-	exit 0
+	stay_down 0
 	;;
 esac
 
-if [[ ${EUID} -ne 0 ]]; then
-	log "ERROR: this image must start as root (do not pass --user); MariaDB drops to the mysql user itself"
-	s6-svc -O .
-	exit 1
+db_name="${DB_NAME:-romm}"
+db_user="${DB_USER:-romm-user}"
+if [[ ! ${db_name} =~ ^[A-Za-z0-9_-]+$ || ! ${db_user} =~ ^[A-Za-z0-9_-]+$ ]]; then
+	log "ERROR: DB_NAME and DB_USER may only contain letters, digits, _ and -"
+	stay_down 1
 fi
 
-mkdir -p "${DATADIR}" "${RUNDIR}"
-chown mysql:mysql "${RUNDIR}"
-if [[ "$(stat -c '%U' "${DATADIR}")" != "mysql" ]]; then
-	chown -R mysql:mysql "${DATADIR}"
+if [[ ! -w ${DATADIR} ]]; then
+	log "ERROR: ${DATADIR} is not writable by $(id -u):$(id -g)"
+	stay_down 1
 fi
 
+# MariaDB refuses to run as root unless told to; only relevant with PUID=0.
+declare -a as_user=()
+if [[ ${EUID} -eq 0 ]]; then
+	as_user=(--user=root)
+fi
+
+mkdir -p "${RUNDIR}"
+
+fresh=0
 if [[ ! -d "${DATADIR}/mysql" ]]; then
 	log "Empty data directory, creating a new database (this can take a minute)"
 	mariadb-install-db \
-		--user=mysql \
+		"${as_user[@]}" \
 		--basedir=/usr \
 		--datadir="${DATADIR}" \
 		--auth-root-authentication-method=socket \
 		--skip-test-db >/dev/null
+	fresh=1
 fi
 
-log "Starting MariaDB on 127.0.0.1:${DB_PORT:-3306}"
+# After an image rebuild moves to a newer MariaDB series, the system tables
+# need upgrading before normal use. This starts a private, network-less server
+# just for that, the same way the official MariaDB image does.
+upgrade_system_tables() {
+	local sock="${RUNDIR}/upgrade.sock" pid rc=0 up=0
+	mariadbd \
+		"${as_user[@]}" \
+		--datadir="${DATADIR}" \
+		--socket="${sock}" \
+		--pid-file="${RUNDIR}/upgrade.pid" \
+		--skip-networking \
+		--skip-grant-tables &
+	pid=$!
+	for ((i = 0; i < 240; i++)); do
+		if mariadb-admin --socket="${sock}" -uroot ping --silent >/dev/null 2>&1; then
+			up=1
+			break
+		fi
+		kill -0 "${pid}" 2>/dev/null || break
+		sleep 0.5
+	done
+	if ((up == 1)); then
+		mariadb-upgrade --socket="${sock}" -uroot --upgrade-system-tables >/dev/null 2>&1 || rc=1
+		mariadb-admin --socket="${sock}" -uroot shutdown >/dev/null 2>&1 || kill "${pid}" 2>/dev/null || true
+	else
+		rc=1
+		kill "${pid}" 2>/dev/null || true
+	fi
+	wait "${pid}" 2>/dev/null || true
+	return "${rc}"
+}
+
+if ((fresh == 0)) && command -v mariadb-upgrade >/dev/null 2>&1; then
+	server_series="$(mariadbd --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
+	data_series=""
+	for info in mariadb_upgrade_info mysql_upgrade_info; do
+		if [[ -r "${DATADIR}/${info}" ]]; then
+			data_series="$(grep -oE '^[0-9]+\.[0-9]+' "${DATADIR}/${info}" | head -n 1 || true)"
+			break
+		fi
+	done
+	if [[ -n ${server_series} && ${server_series} != "${data_series}" ]]; then
+		log "Data is from MariaDB ${data_series:-an unknown version}, server is ${server_series}: upgrading system tables"
+		upgrade_system_tables || log "WARNING: the system table upgrade reported a problem, continuing"
+	fi
+fi
+
+# No password supplied: generate one once and keep it next to the data.
+db_passwd="${DB_PASSWD:-}"
+if [[ -z ${db_passwd} ]]; then
+	if [[ ! -s ${PASSWORD_FILE} ]]; then
+		(
+			umask 077
+			head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"${PASSWORD_FILE}"
+		)
+		log "Generated a database password (stored in ${PASSWORD_FILE})"
+	fi
+	db_passwd="$(<"${PASSWORD_FILE}")"
+fi
+
+sql_passwd="${db_passwd//\\/\\\\}"
+sql_passwd="${sql_passwd//\'/\\\'}"
+
+# Run by the server itself at startup, before it accepts connections, so no
+# admin login is needed. Both host forms are created because loopback TCP can
+# resolve to either. aio-mariadb-ready deletes the file afterwards.
+(
+	umask 077
+	{
+		echo "CREATE DATABASE IF NOT EXISTS \`${db_name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+		for host in localhost 127.0.0.1; do
+			echo "CREATE USER IF NOT EXISTS '${db_user}'@'${host}' IDENTIFIED BY '${sql_passwd}';"
+			echo "ALTER USER '${db_user}'@'${host}' IDENTIFIED BY '${sql_passwd}';"
+			echo "GRANT ALL PRIVILEGES ON \`${db_name}\`.* TO '${db_user}'@'${host}';"
+		done
+	} >"${INIT_SQL}"
+)
+
+log "Starting MariaDB on 127.0.0.1:${DB_PORT:-3306} as $(id -u):$(id -g)"
 
 # Alpine's default config ships with skip-networking; RomM needs TCP on loopback.
 exec mariadbd \
-	--user=mysql \
+	"${as_user[@]}" \
 	--datadir="${DATADIR}" \
-	--socket="${RUNDIR}/mysqld.sock" \
+	--socket="${SOCKET}" \
 	--pid-file="${RUNDIR}/mariadbd.pid" \
+	--init-file="${INIT_SQL}" \
 	--skip-networking=0 \
 	--bind-address=127.0.0.1 \
 	--port="${DB_PORT:-3306}" \
