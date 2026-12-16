@@ -113,6 +113,15 @@ docker restart -t 60 "${NAME}" >/dev/null
 sleep 5
 wait_for_romm "PUID/PGID, after restart"
 check_tables "PUID/PGID, after restart"
+# Pretend the data came from an older MariaDB series so the system table
+# upgrade path runs, and prove the container still comes up afterwards.
+echo "10.11" | sudo tee "${WORK}/db/.romm-aio-mariadb-series" >/dev/null
+sudo chown "${TEST_UID}:${TEST_GID}" "${WORK}/db/.romm-aio-mariadb-series"
+docker restart -t 60 "${NAME}" >/dev/null
+sleep 5
+wait_for_romm "PUID/PGID, after forced upgrade"
+check_tables "PUID/PGID, after forced upgrade"
+docker logs "${NAME}" 2>&1 | grep -F "[romm-aio][mariadb" | tail -n 8 || true
 echo "::endgroup::"
 
 echo "::group::2. Defaults"

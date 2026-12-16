@@ -11,6 +11,8 @@ RUNDIR=/run/mysqld
 SOCKET="${RUNDIR}/mysqld.sock"
 INIT_SQL="${RUNDIR}/init.sql"
 PASSWORD_FILE="${DATADIR}/.romm-aio-db-password"
+SERIES_FILE="${DATADIR}/.romm-aio-mariadb-series"
+UPGRADE_LOG="${DATADIR}/.romm-aio-upgrade.log"
 
 log() { echo "[romm-aio][mariadb] $*"; }
 
@@ -61,9 +63,11 @@ if [[ ! -d "${DATADIR}/mysql" ]]; then
 	fresh=1
 fi
 
-# After an image rebuild moves to a newer MariaDB series, the system tables
-# need upgrading before normal use. This starts a private, network-less server
-# just for that, the same way the official MariaDB image does.
+# After an image rebuild moves to a newer MariaDB series (11.8 -> 12.x, say),
+# the system tables need upgrading before normal use. This starts a private,
+# network-less server just for that, the same way the official MariaDB image
+# does. Every step is time-limited so a stuck upgrade can never block startup,
+# and its output is kept in ${UPGRADE_LOG}.
 upgrade_system_tables() {
 	local sock="${RUNDIR}/upgrade.sock" pid rc=0 up=0
 	mariadbd \
@@ -74,8 +78,8 @@ upgrade_system_tables() {
 		--skip-networking \
 		--skip-grant-tables &
 	pid=$!
-	for ((i = 0; i < 240; i++)); do
-		if mariadb-admin --socket="${sock}" -uroot ping --silent >/dev/null 2>&1; then
+	for ((i = 0; i < 120; i++)); do
+		if [[ -S ${sock} ]] && timeout 5 mariadb-admin --socket="${sock}" -uroot ping --silent >/dev/null 2>&1; then
 			up=1
 			break
 		fi
@@ -83,29 +87,46 @@ upgrade_system_tables() {
 		sleep 0.5
 	done
 	if ((up == 1)); then
-		mariadb-upgrade --socket="${sock}" -uroot --upgrade-system-tables >/dev/null 2>&1 || rc=1
-		mariadb-admin --socket="${sock}" -uroot shutdown >/dev/null 2>&1 || kill "${pid}" 2>/dev/null || true
+		timeout 120 mariadb-upgrade --socket="${sock}" -uroot --upgrade-system-tables \
+			>"${UPGRADE_LOG}" 2>&1 </dev/null || rc=$?
+		if ((rc != 0)); then
+			log "mariadb-upgrade ended with status ${rc} (124 means it was stopped after 120s). Last output:"
+			tail -n 15 "${UPGRADE_LOG}" 2>/dev/null | sed 's/^/[romm-aio][mariadb-upgrade] /' || true
+		fi
+		timeout 20 mariadb-admin --socket="${sock}" -uroot shutdown >/dev/null 2>&1 || true
 	else
 		rc=1
-		kill "${pid}" 2>/dev/null || true
+		log "The temporary upgrade server did not answer"
 	fi
+	# Make sure the temporary server is gone before the real one starts.
+	for ((i = 0; i < 60; i++)); do
+		kill -0 "${pid}" 2>/dev/null || break
+		((i == 10)) && kill "${pid}" 2>/dev/null
+		sleep 0.5
+	done
+	kill -9 "${pid}" 2>/dev/null || true
 	wait "${pid}" 2>/dev/null || true
 	return "${rc}"
 }
 
-if ((fresh == 0)) && command -v mariadb-upgrade >/dev/null 2>&1; then
-	server_series="$(mariadbd --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
-	data_series=""
-	for info in mariadb_upgrade_info mysql_upgrade_info; do
-		if [[ -r "${DATADIR}/${info}" ]]; then
-			data_series="$(grep -oE '^[0-9]+\.[0-9]+' "${DATADIR}/${info}" | head -n 1 || true)"
-			break
-		fi
-	done
-	if [[ -n ${server_series} && ${server_series} != "${data_series}" ]]; then
-		log "Data is from MariaDB ${data_series:-an unknown version}, server is ${server_series}: upgrading system tables"
-		upgrade_system_tables || log "WARNING: the system table upgrade reported a problem, continuing"
+# The series (for example 11.8) that last ran on this data is recorded in a
+# small marker file. The upgrade only runs when that marker exists and differs
+# from the server in this image. Data without a marker is simply stamped.
+server_series="$(mariadbd --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1 || true)"
+recorded_series=""
+if [[ -r ${SERIES_FILE} ]]; then
+	recorded_series="$(head -n 1 "${SERIES_FILE}" 2>/dev/null | tr -cd '0-9.' || true)"
+fi
+if ((fresh == 0)) && [[ -n ${server_series} && -n ${recorded_series} && ${recorded_series} != "${server_series}" ]]; then
+	if command -v mariadb-upgrade >/dev/null 2>&1; then
+		log "Data was last used with MariaDB ${recorded_series}, this image has ${server_series}: upgrading system tables"
+		upgrade_system_tables || log "WARNING: the system table upgrade did not finish cleanly, continuing"
+	else
+		log "WARNING: data is from MariaDB ${recorded_series} but mariadb-upgrade is not installed, continuing"
 	fi
+fi
+if [[ -n ${server_series} ]]; then
+	printf '%s\n' "${server_series}" >"${SERIES_FILE}" || true
 fi
 
 # No password supplied: generate one once and keep it next to the data.
@@ -126,7 +147,7 @@ sql_passwd="${sql_passwd//\'/\\\'}"
 
 # Run by the server itself at startup, before it accepts connections, so no
 # admin login is needed. Both host forms are created because loopback TCP can
-# resolve to either. aio-mariadb-ready deletes the file afterwards.
+# resolve to either. The file is only readable by this user.
 (
 	umask 077
 	{
