@@ -21,8 +21,14 @@ WORK="$(mktemp -d)"
 
 fail() {
 	echo "::error::$*"
-	echo "----- last container logs -----"
-	docker logs "${NAME}" 2>&1 | tail -n 200 || true
+	# Repeated lines (a service restarting in a loop) are collapsed so the
+	# start of the log, where the cause usually is, stays visible.
+	echo "----- container logs, first 150 distinct lines -----"
+	docker logs "${NAME}" 2>&1 |
+		sed -E 's/\x1b\[[0-9;]*m//g; s/[0-9]{4}[-\/][0-9]{2}[-\/][0-9]{2} [0-9:]{8}//g; s/[0-9]+#[0-9]+//g' |
+		awk '!seen[$0]++' | head -n 150 || true
+	echo "----- container logs, last 40 lines -----"
+	docker logs "${NAME}" 2>&1 | tail -n 40 || true
 	exit 1
 }
 
@@ -33,18 +39,23 @@ cleanup() {
 trap cleanup EXIT
 
 wait_for_romm() {
-	local label=$1
-	for _ in $(seq 1 150); do
-		if curl -fsS -o /dev/null "http://127.0.0.1:${PORT}/api/heartbeat"; then
-			echo "RomM answered (${label})"
+	local label=$1 tries
+	# Up to 10 minutes: a first start runs every database migration.
+	for tries in $(seq 1 300); do
+		if curl -fs -o /dev/null "http://127.0.0.1:${PORT}/api/heartbeat"; then
+			echo "RomM answered after about $((tries * 2))s (${label})"
 			return 0
 		fi
 		if [[ "$(docker inspect -f '{{.State.Running}}' "${NAME}" 2>/dev/null)" != "true" ]]; then
 			fail "Container exited (${label})"
 		fi
+		# Every 20s, show what the container is doing instead of curl errors.
+		if ((tries % 10 == 0)); then
+			echo "  waiting $((tries * 2))s: $(docker logs --tail 1 "${NAME}" 2>&1 | cut -c1-160)"
+		fi
 		sleep 2
 	done
-	fail "RomM did not answer within 5 minutes (${label})"
+	fail "RomM did not answer within 10 minutes (${label})"
 }
 
 check_tables() {

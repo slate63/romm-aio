@@ -61,4 +61,11 @@ fi
 if [[ ${PUID} -eq 0 ]]; then
 	exec /docker-entrypoint.sh "$@"
 fi
+
+# Docker creates the container's stdout and stderr owned by root. nginx reopens
+# /dev/stdout by path for its logs, which fails after the drop unless the
+# streams belong to the new user. $$ is this script, so these are its streams.
+chown "${PUID}:${PGID}" "/proc/$$/fd/1" "/proc/$$/fd/2" 2>/dev/null ||
+	log "WARNING: could not hand stdout/stderr to ${PUID}:${PGID}"
+
 exec su-exec "${PUID}:${PGID}" /docker-entrypoint.sh "$@"
