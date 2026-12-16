@@ -10,9 +10,48 @@ DATADIR=/var/lib/mysql
 S6_ENV=/run/s6/container_environment
 PASSWORD_FILE="${DATADIR}/.romm-aio-db-password"
 
-log() { echo "[romm-aio][mariadb] $*"; }
+log() { echo "[romm-aio][db-wait] $(date +%T) $*"; }
+
+# AIO_DEBUG=1 prints every command these scripts run.
+if [[ ${AIO_DEBUG:-0} == 1 ]]; then
+	set -x
+fi
+
+# What the database side looks like right now, in one line.
+state() {
+	local proc="not running" sock="missing"
+	if pgrep -x mariadbd >/dev/null 2>&1; then
+		proc="running (pid $(pgrep -x mariadbd | tr '\n' ' '))"
+	fi
+	[[ -S /run/mysqld/mysqld.sock ]] && sock="present"
+	[[ -S /run/mysqld/upgrade.sock ]] && sock="${sock}, upgrade socket present"
+	echo "mariadbd ${proc}; socket ${sock}"
+}
+
+# Everything useful for working out why the database is not answering.
+diagnostics() {
+	log "----- diagnostics -----"
+	log "$(state)"
+	log "processes:"
+	ps 2>/dev/null | sed 's/^/[romm-aio][db-wait]   /' || true
+	log "/run/mysqld:"
+	# shellcheck disable=SC2012  # a plain listing for a human reader
+	ls -la /run/mysqld 2>&1 | sed 's/^/[romm-aio][db-wait]   /' || true
+	log "${DATADIR} (top level):"
+	# shellcheck disable=SC2012
+	ls -la "${DATADIR}" 2>&1 | head -n 40 | sed 's/^/[romm-aio][db-wait]   /' || true
+	for f in .romm-aio-install.log .romm-aio-upgrade.log; do
+		if [[ -s "${DATADIR}/${f}" ]]; then
+			log "last lines of ${f}:"
+			tail -n 20 "${DATADIR}/${f}" 2>/dev/null | sed 's/^/[romm-aio][db-wait]   /' || true
+		fi
+	done
+	log "----- end diagnostics -----"
+}
+
 die() {
 	log "ERROR: $*"
+	diagnostics
 	exit 1
 }
 
@@ -31,19 +70,26 @@ esac
 port="${DB_PORT:-3306}"
 wait_seconds="${AIO_DB_WAIT_SECONDS:-300}"
 ready=0
+log "Waiting for MariaDB on 127.0.0.1:${port} (up to ${wait_seconds}s)"
 for ((i = 0; i < wait_seconds * 2; i++)); do
 	if (echo >"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
 		ready=1
 		break
 	fi
+	# A progress line every 15 seconds.
+	if ((i > 0 && i % 30 == 0)); then
+		log "  still waiting after $((i / 2))s: $(state)"
+	fi
 	sleep 0.5
 done
 ((ready == 1)) || die "MariaDB did not open 127.0.0.1:${port} within ${wait_seconds}s"
+log "MariaDB is listening after about $((i / 2))s"
 
 # Later services read their environment from here.
 if [[ -z ${DB_PASSWD:-} ]]; then
 	[[ -s ${PASSWORD_FILE} ]] || die "${PASSWORD_FILE} is missing"
 	printf '%s' "$(<"${PASSWORD_FILE}")" >"${S6_ENV}/DB_PASSWD"
+	log "Passed the stored database password to RomM"
 fi
 
-log "MariaDB is ready (database '${DB_NAME:-romm}', user '${DB_USER:-romm-user}')"
+log "Database is ready (database '${DB_NAME:-romm}', user '${DB_USER:-romm-user}'); RomM starts its migrations next"

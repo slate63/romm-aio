@@ -10,6 +10,10 @@ ARG ROMM_IMAGE=rommapp/romm
 ARG ROMM_VERSION=latest
 FROM ${ROMM_IMAGE}:${ROMM_VERSION}
 
+# Shown in the startup log so it is clear which build is running.
+ARG ROMM_VERSION
+RUN echo "${ROMM_VERSION}" > /romm-aio-version
+
 # The checks after the install make the build fail loudly if a future RomM
 # release drops something this image relies on.
 RUN set -eux; \

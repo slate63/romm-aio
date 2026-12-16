@@ -10,7 +10,12 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-log() { echo "[romm-aio][init] $*"; }
+log() { echo "[romm-aio][init] $(date +%T) $*"; }
+
+# AIO_DEBUG=1 prints every command these scripts run.
+if [[ ${AIO_DEBUG:-0} == 1 ]]; then
+	set -x
+fi
 
 if [[ ${EUID} -ne 0 ]]; then
 	log "Started as $(id -u):$(id -g) via --user, PUID/PGID are ignored"
@@ -26,6 +31,7 @@ fi
 
 log "User UID: ${PUID}"
 log "User GID: ${PGID}"
+log "Kernel $(uname -r), open-file limit $(ulimit -n), image built on RomM $(cat /romm-aio-version 2>/dev/null || echo unknown)"
 
 # Point the image's romm account at the requested IDs so the user has a name
 # and a home directory inside the container.
@@ -39,10 +45,14 @@ fi
 own() {
 	local dir=$1
 	[[ -d ${dir} ]] || return 0
-	if [[ "$(stat -c '%u:%g' "${dir}")" != "${PUID}:${PGID}" ]]; then
-		log "Setting ownership of ${dir}"
+	local owner
+	owner="$(stat -c '%u:%g' "${dir}")"
+	if [[ ${owner} != "${PUID}:${PGID}" ]]; then
+		log "Setting ownership of ${dir} (was ${owner})"
 		chown -R "${PUID}:${PGID}" "${dir}" ||
 			log "WARNING: could not change ownership of ${dir}"
+	else
+		log "Ownership of ${dir} is already correct"
 	fi
 }
 
@@ -68,4 +78,5 @@ fi
 chown "${PUID}:${PGID}" "/proc/$$/fd/1" "/proc/$$/fd/2" 2>/dev/null ||
 	log "WARNING: could not hand stdout/stderr to ${PUID}:${PGID}"
 
+log "Dropping to ${PUID}:${PGID} and starting services"
 exec su-exec "${PUID}:${PGID}" /docker-entrypoint.sh "$@"

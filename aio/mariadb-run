@@ -14,7 +14,14 @@ PASSWORD_FILE="${DATADIR}/.romm-aio-db-password"
 SERIES_FILE="${DATADIR}/.romm-aio-mariadb-series"
 UPGRADE_LOG="${DATADIR}/.romm-aio-upgrade.log"
 
-log() { echo "[romm-aio][mariadb] $*"; }
+INSTALL_LOG="${DATADIR}/.romm-aio-install.log"
+
+log() { echo "[romm-aio][mariadb] $(date +%T) $*"; }
+
+# AIO_DEBUG=1 prints every command these scripts run.
+if [[ ${AIO_DEBUG:-0} == 1 ]]; then
+	set -x
+fi
 
 # Stop, and tell s6 not to start this service again.
 stay_down() {
@@ -51,16 +58,29 @@ fi
 
 mkdir -p "${RUNDIR}"
 
+log "Step 1/5: checking the environment"
+log "  running as $(id -u):$(id -g), kernel $(uname -r), open-file limit $(ulimit -n)"
+log "  data directory ${DATADIR}: filesystem $(stat -f -c '%T' "${DATADIR}" 2>/dev/null || echo unknown), $(df -hP "${DATADIR}" 2>/dev/null | awk 'NR==2 {print $4}' || echo unknown) free, $(find "${DATADIR}" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) entries"
+log "  server: $(mariadbd --version 2>/dev/null || echo 'mariadbd --version failed')"
+
 fresh=0
 if [[ ! -d "${DATADIR}/mysql" ]]; then
-	log "Empty data directory, creating a new database (this can take a minute)"
-	mariadb-install-db \
+	log "Step 2/5: empty data directory, creating a new database (this can take a minute)"
+	started=${SECONDS}
+	if ! mariadb-install-db \
 		"${as_user[@]}" \
 		--basedir=/usr \
 		--datadir="${DATADIR}" \
 		--auth-root-authentication-method=socket \
-		--skip-test-db >/dev/null
+		--skip-test-db >"${INSTALL_LOG}" 2>&1; then
+		log "ERROR: creating the database failed. Output:"
+		tail -n 40 "${INSTALL_LOG}" 2>/dev/null | sed 's/^/[romm-aio][mariadb-install] /' || true
+		exit 1
+	fi
+	log "  new database created in $((SECONDS - started))s"
 	fresh=1
+else
+	log "Step 2/5: existing database found, not creating one"
 fi
 
 # After an image rebuild moves to a newer MariaDB series (11.8 -> 12.x, say),
@@ -78,6 +98,7 @@ upgrade_system_tables() {
 		--skip-networking \
 		--skip-grant-tables &
 	pid=$!
+	log "  temporary upgrade server started (pid ${pid}), waiting for it"
 	for ((i = 0; i < 120; i++)); do
 		if [[ -S ${sock} ]] && timeout 5 mariadb-admin --socket="${sock}" -uroot ping --silent >/dev/null 2>&1; then
 			up=1
@@ -87,8 +108,10 @@ upgrade_system_tables() {
 		sleep 0.5
 	done
 	if ((up == 1)); then
+		log "  temporary server answered, running mariadb-upgrade (limit 120s)"
 		timeout 120 mariadb-upgrade --socket="${sock}" -uroot --upgrade-system-tables \
 			>"${UPGRADE_LOG}" 2>&1 </dev/null || rc=$?
+		log "  mariadb-upgrade finished with status ${rc}"
 		if ((rc != 0)); then
 			log "mariadb-upgrade ended with status ${rc} (124 means it was stopped after 120s). Last output:"
 			tail -n 15 "${UPGRADE_LOG}" 2>/dev/null | sed 's/^/[romm-aio][mariadb-upgrade] /' || true
@@ -106,6 +129,7 @@ upgrade_system_tables() {
 	done
 	kill -9 "${pid}" 2>/dev/null || true
 	wait "${pid}" 2>/dev/null || true
+	log "  temporary upgrade server stopped"
 	return "${rc}"
 }
 
@@ -117,13 +141,16 @@ recorded_series=""
 if [[ -r ${SERIES_FILE} ]]; then
 	recorded_series="$(head -n 1 "${SERIES_FILE}" 2>/dev/null | tr -cd '0-9.' || true)"
 fi
+log "Step 3/5: version check (this image: ${server_series:-unknown}, data last used with: ${recorded_series:-not recorded})"
 if ((fresh == 0)) && [[ -n ${server_series} && -n ${recorded_series} && ${recorded_series} != "${server_series}" ]]; then
 	if command -v mariadb-upgrade >/dev/null 2>&1; then
-		log "Data was last used with MariaDB ${recorded_series}, this image has ${server_series}: upgrading system tables"
+		log "  series changed, upgrading system tables"
 		upgrade_system_tables || log "WARNING: the system table upgrade did not finish cleanly, continuing"
 	else
 		log "WARNING: data is from MariaDB ${recorded_series} but mariadb-upgrade is not installed, continuing"
 	fi
+else
+	log "  no upgrade needed"
 fi
 if [[ -n ${server_series} ]]; then
 	printf '%s\n' "${server_series}" >"${SERIES_FILE}" || true
@@ -137,9 +164,13 @@ if [[ -z ${db_passwd} ]]; then
 			umask 077
 			head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"${PASSWORD_FILE}"
 		)
-		log "Generated a database password (stored in ${PASSWORD_FILE})"
+		log "Step 4/5: generated a database password (stored in ${PASSWORD_FILE})"
+	else
+		log "Step 4/5: using the stored database password"
 	fi
 	db_passwd="$(<"${PASSWORD_FILE}")"
+else
+	log "Step 4/5: using the database password from DB_PASSWD"
 fi
 
 sql_passwd="${db_passwd//\\/\\\\}"
@@ -160,7 +191,8 @@ sql_passwd="${sql_passwd//\'/\\\'}"
 	} >"${INIT_SQL}"
 )
 
-log "Starting MariaDB on 127.0.0.1:${DB_PORT:-3306} as $(id -u):$(id -g)"
+log "  wrote startup SQL for database '${db_name}' and user '${db_user}'"
+log "Step 5/5: starting MariaDB on 127.0.0.1:${DB_PORT:-3306} (its own log lines follow)"
 
 # Alpine's default config ships with skip-networking; RomM needs TCP on loopback.
 exec mariadbd \

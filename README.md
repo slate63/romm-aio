@@ -84,6 +84,28 @@ docker exec romm romm-db dump > romm.sql     # backup while running
 Copying the `db` folder is also a valid backup, but only while the container is
 stopped.
 
+## Logs and troubleshooting
+
+`docker logs romm` shows every startup step. Lines from this image start with
+`[romm-aio]`:
+
+- `[romm-aio][init]` is the entrypoint: the user it will run as and any folder
+  ownership it changes.
+- `[romm-aio][mariadb]` is the database start, numbered `Step 1/5` to
+  `Step 5/5`.
+- `[romm-aio][db-wait]` is RomM waiting for the database. It prints a progress
+  line every 15 seconds and, if the database never answers, a diagnostics block
+  with the running processes and the data folder's contents.
+
+To see only those lines:
+
+```bash
+docker logs romm 2>&1 | grep -F "[romm-aio]"
+```
+
+Add `-e AIO_DEBUG=1` to the `docker run` command to print every command the
+startup scripts execute.
+
 ## Updating
 
 ```bash
