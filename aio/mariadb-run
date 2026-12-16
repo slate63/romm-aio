@@ -1,0 +1,57 @@
+#!/command/with-contenv bash
+# s6 longrun: the bundled MariaDB server.
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+DATADIR=/var/lib/mysql
+RUNDIR=/run/mysqld
+
+log() { echo "[romm-aio][mariadb] $*"; }
+
+# An external database was configured: stay down and tell s6 not to retry.
+case "${DB_HOST:-127.0.0.1}" in
+127.0.0.1 | localhost | ::1) ;;
+*)
+	log "DB_HOST=${DB_HOST} is external, not starting the bundled MariaDB"
+	s6-svc -O .
+	exit 0
+	;;
+esac
+
+if [[ ${EUID} -ne 0 ]]; then
+	log "ERROR: this image must start as root (do not pass --user); MariaDB drops to the mysql user itself"
+	s6-svc -O .
+	exit 1
+fi
+
+mkdir -p "${DATADIR}" "${RUNDIR}"
+chown mysql:mysql "${RUNDIR}"
+if [[ "$(stat -c '%U' "${DATADIR}")" != "mysql" ]]; then
+	chown -R mysql:mysql "${DATADIR}"
+fi
+
+if [[ ! -d "${DATADIR}/mysql" ]]; then
+	log "Empty data directory, creating a new database (this can take a minute)"
+	mariadb-install-db \
+		--user=mysql \
+		--basedir=/usr \
+		--datadir="${DATADIR}" \
+		--auth-root-authentication-method=socket \
+		--skip-test-db >/dev/null
+fi
+
+log "Starting MariaDB on 127.0.0.1:${DB_PORT:-3306}"
+
+# Alpine's default config ships with skip-networking; RomM needs TCP on loopback.
+exec mariadbd \
+	--user=mysql \
+	--datadir="${DATADIR}" \
+	--socket="${RUNDIR}/mysqld.sock" \
+	--pid-file="${RUNDIR}/mariadbd.pid" \
+	--skip-networking=0 \
+	--bind-address=127.0.0.1 \
+	--port="${DB_PORT:-3306}" \
+	--character-set-server=utf8mb4 \
+	--collation-server=utf8mb4_unicode_ci

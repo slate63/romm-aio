@@ -1,0 +1,196 @@
+name: Build RomM all-in-one
+
+# Builds the image, boots it to prove RomM and the bundled MariaDB both come
+# up, and only then pushes it to ghcr.io/<you>/romm-aio.
+#
+#   - daily:   checks for a new stable RomM release and builds it if there is one
+#   - push:    rebuilds when the Dockerfile, scripts or this workflow change
+#   - manual:  "Run workflow" button, optionally with a specific RomM version
+
+on:
+  schedule:
+    - cron: "23 7 * * *"
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - "aio/**"
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      romm_version:
+        description: RomM version to build, e.g. 5.5.2 (blank = latest stable release)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: romm-aio-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: rommapp/romm
+  UPSTREAM_IMAGE: rommapp/romm
+  PLATFORMS: linux/amd64,linux/arm64
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide what to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.romm_version }}
+        run: |
+          set -euo pipefail
+
+          latest="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq .tag_name)"
+          latest="${latest#v}"
+          version="${REQUESTED_VERSION:-}"
+          version="${version#v}"
+          version="${version:-$latest}"
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$version' does not look like a RomM version"
+            exit 1
+          fi
+
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/romm-aio"
+          tags="-t ${image}:${version}"
+          if [[ "$version" == "$latest" ]]; then
+            tags="${tags} -t ${image}:latest"
+          fi
+
+          build=true
+          if ! docker manifest inspect "${UPSTREAM_IMAGE}:${version}" >/dev/null 2>&1; then
+            echo "::notice::${UPSTREAM_IMAGE}:${version} is not on Docker Hub yet, nothing to build"
+            build=false
+          elif [[ "$GITHUB_EVENT_NAME" == "schedule" ]] &&
+            docker manifest inspect "${image}:${version}" >/dev/null 2>&1; then
+            echo "::notice::${image}:${version} already exists, nothing to build"
+            build=false
+          fi
+
+          {
+            echo "version=${version}"
+            echo "image=${image}"
+            echo "tags=${tags}"
+            echo "build=${build}"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Buildx
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build test image
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          docker buildx build \
+            --load \
+            --platform linux/amd64 \
+            --build-arg "ROMM_IMAGE=${UPSTREAM_IMAGE}" \
+            --build-arg "ROMM_VERSION=${VERSION}" \
+            -t romm-aio:test \
+            .
+
+      - name: Smoke test
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+
+          wait_for_romm() {
+            local label=$1
+            for _ in $(seq 1 150); do
+              if curl -fsS -o /dev/null http://127.0.0.1:8080/api/heartbeat; then
+                echo "RomM answered (${label})"
+                return 0
+              fi
+              if [[ "$(docker inspect -f '{{.State.Running}}' romm-aio-test)" != "true" ]]; then
+                echo "::error::Container exited (${label})"
+                return 1
+              fi
+              sleep 2
+            done
+            echo "::error::RomM did not answer within 5 minutes (${label})"
+            return 1
+          }
+
+          mkdir -p "${RUNNER_TEMP}/library/roms"
+          docker run -d \
+            --name romm-aio-test \
+            -p 8080:8080 \
+            -e ROMM_AUTH_SECRET_KEY="$(openssl rand -hex 32)" \
+            -v "${RUNNER_TEMP}/library:/romm/library" \
+            romm-aio:test
+
+          wait_for_romm "first start"
+
+          tables="$(docker exec romm-aio-test mariadb --socket=/run/mysqld/mysqld.sock -uroot -N -B \
+            -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='romm'")"
+          echo "Tables in the bundled database: ${tables}"
+          if [[ "${tables}" -lt 1 ]]; then
+            echo "::error::RomM did not create its tables in the bundled MariaDB"
+            exit 1
+          fi
+
+          # A second start proves the existing data directory is picked up again.
+          docker restart -t 60 romm-aio-test
+          sleep 5
+          wait_for_romm "after restart"
+
+      - name: Show container logs
+        if: failure() && steps.plan.outputs.build == 'true'
+        run: docker logs romm-aio-test 2>&1 | tail -n 300 || true
+
+      - name: Build and push
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAGS: ${{ steps.plan.outputs.tags }}
+        run: |
+          # shellcheck disable=SC2086  # TAGS is a list of -t arguments
+          docker buildx build \
+            --push \
+            --platform "${PLATFORMS}" \
+            --build-arg "ROMM_IMAGE=${UPSTREAM_IMAGE}" \
+            --build-arg "ROMM_VERSION=${VERSION}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --label "org.opencontainers.image.description=RomM ${VERSION} with a bundled MariaDB" \
+            ${TAGS} \
+            .
+
+      - name: Summary
+        if: steps.plan.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          IMAGE: ${{ steps.plan.outputs.image }}
+        run: |
+          {
+            echo "### Published RomM ${VERSION} all-in-one"
+            echo
+            echo '```'
+            echo "docker pull ${IMAGE}:${VERSION}"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
